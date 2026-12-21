@@ -1,296 +1,150 @@
-# rCore-Tutorial-v3
-rCore-Tutorial version 3.6. See the [Documentation in Chinese](https://rcore-os.github.io/rCore-Tutorial-Book-v3/).
+# 让 rCore 运行未经修改的 Linux 程序
 
-rCore-Tutorial API Docs.  See the [API Docs of Ten OSes ](#OS-API-DOCS)
+rCore-Tutorial-v3 的 Linux ABI 兼容层。
 
-If you don't know  Rust Language and try to learn it, please visit [Rust Learning Resources](https://github.com/rcore-os/rCore/wiki/study-resource-of-system-programming-in-RUST)
+rCore 是一个用 Rust 写的 RISC-V 教学内核，已经有进程、虚拟内存、文件系统和 59 个用户程序。这些用户程序按 rCore 自己的约定编译：系统调用号、参数传递、程序装载和启动参数布局都和 Linux 不同。这个项目在内核里加了一层 Linux 兼容，让同一个内核同时支持两套约定：原有程序不用迁移，Linux 静态程序不用修改二进制就能运行。
 
-Official QQ group number: 735045051
+我们想验证的问题很具体：一个已经能运行自己用户程序的内核，能不能在不迁移原有程序、不修改 Linux 二进制的前提下，直接运行 Linux 程序。之所以值得做，是因为自己做的系统（课程、嵌入式、专用设备）常常能跑起来，却用不上现成的 Linux 软件，而通用软件都是按主流系统的接口写的。
 
-## news
-- 23/06/2022: Version 3.6.0 is on the way! Now we directly update the code on chX branches, please periodically check if there are any updates.
+成员：吕思睿、李劲翔
 
-## Overview
+## 现在能跑到什么程度
 
-This project aims to show how to write an **Unix-like OS** running on **RISC-V** platforms **from scratch** in **[Rust](https://www.rust-lang.org/)** for **beginners** without any background knowledge about **computer architectures, assembly languages or operating systems**.
+| 程序 | 验证内容 | 结果 |
+| --- | --- | --- |
+| `min_raw` | 1920 字节，只用 `write(64)` 和 `exit(93)` | 打印 `[P1] hello from a Linux-ABI RISC-V binary` 后正常退出 |
+| `min_std` | 6.9 MB，Rust 标准库 + musl | 打印 `[B] argv = ["min_std", "hello", "world"]` |
+| `min_eno` | 故意调用未实现的 9999 号调用 | 进程收到 `-ENOSYS`，内核继续运行 |
+| `min_file` | `openat`、`write`、`lseek`、`read`、`fstat`、`getdents64` | 输出 `min_file: openat/write/lseek/read/fstat/getdents64 passed` |
+| `min_proc` | `clone`、`execve`、`wait4` | 输出 `min_proc: clone/execve/wait4 passed` |
+| `busybox` | Alpine busybox-static 1.38.0-r9，RISC-V static-pie | `echo`、`cat /filex`、`ls /` 正常；`ls /` 的 66 项与主机同版本 busybox 逐行一致 |
+| 原有用户程序 | 59 个用户程序和 `usertests` | `user/` 没有改动，`usertests` 输出 `Usertests passed!` |
+| 性能 | 500,000 次 `getpid`，用 `get_time` 取前后毫秒 | 基线中位数 3792 ms，当前 3782 ms（各 3 次，差异在 QEMU 波动范围内） |
 
-## Features
+内核改动集中在 12 个文件，新增 1039 行、删除 76 行（`git diff c91bd375..afd0db7a -- os easy-fs`）；`user/` 目录下的原有用户程序没有任何改动。
 
-* Platform supported: `qemu-system-riscv64` simulator or dev boards based on [Kendryte K210 SoC](https://canaan.io/product/kendryteai) such as [Maix Dock](https://www.seeedstudio.com/Sipeed-MAIX-Dock-p-4815.html)
-* OS
-  * concurrency of multiple processes each of which contains mutiple native threads
-  * preemptive scheduling(Round-Robin algorithm)
-  * dynamic memory management in kernel
-  * virtual memory
-  * a simple file system with a block cache
-  * an interactive shell in the userspace
-* **only 4K+ LoC**
-* [A detailed documentation in Chinese](https://rcore-os.github.io/rCore-Tutorial-Book-v3/) in spite of the lack of comments in the code(English version is not available at present)
+实际终端输出（完整日志见 [验证报告](project/docs/verification.md)）：
 
-## Prerequisites
-
-### Install Rust
-
-See [official guide](https://www.rust-lang.org/tools/install).
-
-Install some tools:
-
-```sh
-$ rustup target add riscv64gc-unknown-none-elf
-$ cargo install cargo-binutils --vers =0.3.3
-$ rustup component add llvm-tools-preview
-$ rustup component add rust-src
+```text
+>> min_raw
+[P1] hello from a Linux-ABI RISC-V binary
+>> min_std hello world
+[B] hello from std + musl
+[B] argv = ["min_std", "hello", "world"]
+>> min_eno
+min_eno: calling unimplemented syscall 9999
+min_eno: got -ENOSYS, kernel still alive
+>> min_file
+min_file: openat/write/lseek/read/fstat/getdents64 passed
+>> min_proc
+min_proc: clone/execve/wait4 passed
+>> busybox echo hello
+hello
+>> busybox cat /filex
+hello
 ```
 
-### Install Qemu
+## 问题出在三个地方
 
-Here we manually compile and install Qemu 7.0.0. For example, on Ubuntu 18.04:
+我们先用一个最小的 Linux 程序走了一遍。它 1920 字节，只有 10 条指令，先调用 `write` 打印一行，再调用 `exit` 退出。程序能被装入，也能进入用户态，但马上触发 `Illegal Instruction`。沿着这条线查下去，一共遇到三层问题。
 
-```sh
-# install dependency packages
-$ sudo apt install autoconf automake autotools-dev curl libmpc-dev libmpfr-dev libgmp-dev \
-              gawk build-essential bison flex texinfo gperf libtool patchutils bc \
-              zlib1g-dev libexpat-dev pkg-config  libglib2.0-dev libpixman-1-dev git tmux python3 python3-pip ninja-build
-# download Qemu source code
-$ wget https://download.qemu.org/qemu-7.0.0.tar.xz
-# extract to qemu-7.0.0/
-$ tar xvJf qemu-7.0.0.tar.xz
-$ cd qemu-7.0.0
-# build
-$ ./configure --target-list=riscv64-softmmu,riscv64-linux-user
-$ make -j$(nproc)
+### 装载：段不一定从页边界开始
+
+Linux 只要求 ELF 段的文件偏移和内存地址“除以 4096 的余数相同”，并不要求段从页首开始。`min_raw` 的执行段从 `0x11200` 开始，页内偏移是 `0x200`；rCore 原来的装载器假设段从页边界开始，把内容写到了页首，整段代码向前错了 512 字节，CPU 在入口处读到空白。改成按页内偏移写入后，`min_raw` 第一次正常退出。
+
+### 启动：标准库从用户栈顶找参数
+
+标准库启动时要知道程序名、命令行参数和环境变量。Linux 把它们按固定格式放在用户栈顶，musl 的启动代码一上来就把栈顶的整数当作 `argc`。rCore 原来不往栈上放这个整数，而是用寄存器传 `argc` 和 `argv`。我们按 Linux 的布局构造了 `argc`、`argv`、`envp` 和 `auxv`，启动栈对齐到 16 字节，之后 6.9 MB 的 `min_std` 才能正常进入 `main` 并打印出参数。
+
+### 系统调用：两套约定和 4/24
+
+我们统计的 `min_std` 启动路径用到了 24 种系统调用，rCore 原来只有 4 种能直接对上。除了缺失，还有编号冲突：Linux 的 `dup` 是 23，rCore 放在 24；Linux 的 56 号是 `openat(dirfd, path, flags, mode)`，rCore 的 56 号是两参数的 `open`。更严重的是，内核遇到不认识的调用会直接 `panic`，整个系统一起崩掉。我们把系统调用入口扩展到 6 个参数（`a0` 到 `a5`），为每个进程记录它使用哪套 ABI，未实现的调用只返回 `-ENOSYS`。
+
+## 实现上有几个关键选择
+
+**ABI 是进程的属性。** `ProcessControlBlock` 里有一个 `abi` 字段，系统调用入口根据它把调用分给 rCore 或 Linux 的实现。这样两套约定可以在同一个内核里共存，不需要把原有的 59 个程序迁移到 Linux 约定。Linux 程序由 `execve` 启动时强制使用 Linux ABI；rCore 的 `exec` 则读取文件系统里的 `.linux-abi` 清单，清单由打包脚本生成，二进制本身不改。它相当于一个最小的 binfmt 注册。
+
+```rust
+pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize {
+    let abi = current_process().inner_exclusive_access().abi;
+    match abi {
+        Abi::RCore => syscall_rcore(syscall_id, args),
+        Abi::Linux => syscall_linux(syscall_id, args),
+    }
+}
 ```
 
-Then, add following contents to `~/.bashrc`(please adjust these paths according to your environment):
+**装载器处理页内偏移和 static-pie。** 按 `p_vaddr % 4096` 把段内容写进对应页，并把 ELF 头、入口和 `AT_PHDR` 的地址算对。Alpine 的 busybox 是 `ET_DYN` 的 static-pie，虚拟地址以 0 为基准；装载器给它加上 `0x10000` 的 load bias，程序自己的启动代码负责相对重定位，内核不需要实现动态链接器。
 
-```
-export PATH=$PATH:/path/to/qemu-7.0.0/build
-```
+**文件、进程和内存能力按需补齐。** easy-fs 原来只能查找、创建、列目录和读写，没有文件大小、类型和目录项信息。我们补了 `size`、`is_dir`、`readdir`，在 `File` trait 上加了 `seek`、`metadata`、`readdir`，Linux 侧才实现了 `openat`、`lseek`、`fstat`、`newfstatat`、`getdents64`、`writev`。进程侧补了 fork 类型的 `clone`、`execve`、`wait4`、`exit_group`，内存侧补了 `brk` 和匿名 `mmap`。
 
-Finally, update the current shell:
+兼容层现在有 37 个 Linux 调用号进入分派表：25 个有实际处理，10 个是返回成功的最小桩，2 个（`sysinfo`、`mremap`）明确返回 `-ENOSYS`。每一项的实现程度、为什么当前验收够用、以及还没做的部分，写在 [设计说明](project/docs/design.md) 里。
 
-```sh
-$ source ~/.bashrc
-```
+## 复现
 
-Now we can check the version of Qemu:
+在仓库根目录执行：
 
-```sh
-$ qemu-system-riscv64 --version
-QEMU emulator version 7.0.0
-Copyright (c) 2003-2020 Fabrice Bellard and the QEMU Project developers
+```bash
+rustup target add riscv64gc-unknown-linux-musl   # 一次性
+project/scripts/build-programs.sh                # 编译 5 个 Linux 测试程序
+project/scripts/pack-fs-img.sh                   # 构建内核、注入测试程序、生成文件系统镜像
+project/scripts/run-qemu.sh                      # 启动 QEMU；退出按 Ctrl-A 再按 X
 ```
 
-### Install RISC-V GNU Embedded Toolchain(including GDB)
+进入 rCore 命令行后执行：
 
-Download the compressed file according to your platform From [Sifive website](https://www.sifive.com/software)(Ctrl+F 'toolchain').
-
-Extract it and append the location of the 'bin' directory under its root directory to `$PATH`.
-
-For example, we can check the version of GDB:
-
-```sh
-$ riscv64-unknown-elf-gdb --version
-GNU gdb (SiFive GDB-Metal 10.1.0-2020.12.7) 10.1
-Copyright (C) 2020 Free Software Foundation, Inc.
-License GPLv3+: GNU GPL version 3 or later <http://gnu.org/licenses/gpl.html>
-This is free software: you are free to change and redistribute it.
-There is NO WARRANTY, to the extent permitted by law.
-```
-
-### Install serial tools(Optional, if you want to run on K210)
-
-```sh
-$ pip3 install pyserial
-$ sudo apt install python3-serial
-```
-
-## Run our project
-
-### Qemu
-
-```sh
-$ git clone https://github.com/rcore-os/rCore-Tutorial-v3.git
-$ cd rCore-Tutorial-v3/os
-$ make run
-```
-
-After outputing some debug messages, the kernel lists all the applications available and enter the user shell:
-
-```
-/**** APPS ****
-mpsc_sem
+```text
+min_raw
+min_std hello world
+min_file
+min_proc
 usertests
-pipetest
-forktest2
-cat
-initproc
-race_adder_loop
-threads_arg
-race_adder_mutex_spin
-race_adder_mutex_blocking
-forktree
-user_shell
-huge_write
-race_adder
-race_adder_atomic
-threads
-stack_overflow
-filetest_simple
-forktest_simple
-cmdline_args
-run_pipe_test
-forktest
-matrix
-exit
-fantastic_text
-sleep_simple
-yield
-hello_world
-pipe_large_test
-sleep
-phil_din_mutex
-**************/
-Rust user shell
->> 
+busybox ls /
 ```
 
-You can run any application except for `initproc` and `user_shell` itself. To run an application, just input its filename and hit enter. `usertests` can run a bunch of applications, thus it is recommended.
+busybox 二进制不随仓库提交，获取方式见 [project/third_party/README.md](project/third_party/README.md)。没有放 busybox 时，其余 5 个测试程序仍会被注入。
 
-Type `Ctrl+a` then `x` to exit Qemu.
+验证环境是 WSL2 / Ubuntu 24.04 x86_64、rustc 1.98.x、QEMU 8.2.2。测试方法、基准数据、原始日志索引和未覆盖项见 [验证报告](project/docs/verification.md)。
 
-### K210
+## 当前边界
 
-Before chapter 6, you do not need a SD card:
+- 只支持静态链接的 RISC-V Linux 程序。内核没有动态加载器，glibc 版 busybox 不在验收范围内。
+- 没有进程级当前工作目录：相对路径目前按根目录解析，验收用的是 `/filex` 和 `ls /`。
+- 没有 `mkdir`、`rmdir`、`unlink`、`rename` 等目录操作，easy-fs 本身也不支持。
+- 没有 Linux 线程：`clone` 只支持 fork 类调用，带 `CLONE_VM` 或 `CLONE_THREAD` 时返回 `-ENOSYS`。信号只做了启动所需的最小返回，`tkill`、`sigaltstack`、`rt_sigaction` 等是空实现。
+- 文件映射 `mmap`、`MAP_FIXED`、`mprotect`、`munmap` 的完整语义没有实现；`brk` 只增不减；`sysinfo`、`mremap` 返回 `-ENOSYS`。
+- ABI 由 `.linux-abi` 清单显式选择，不是从 ELF 文件自动识别；错误码转换也还比较粗。
+- 只在 QEMU 的 rCore-Tutorial 环境做过验证，没有在 K210 开发板上跑过。
 
-```sh
-$ git clone https://github.com/rcore-os/rCore-Tutorial-v3.git
-$ cd rCore-Tutorial-v3/os
-$ make run BOARD=k210
-```
+## 文档和代码入口
 
-From chapter 6, before running the kernel, we should insert a SD card into PC and manually write the filesystem image to it:
+文档：
 
-```sh
-$ cd rCore-Tutorial-v3/os
-$ make sdcard
-```
+| 文件 | 内容 |
+| --- | --- |
+| [project/docs/design.md](project/docs/design.md) | 总体结构、装载与启动栈、系统调用层、设计取舍、代码导读 |
+| [project/docs/verification.md](project/docs/verification.md) | 测试矩阵、原始日志索引、回归与基准方法、复现步骤 |
+| [project/docs/proposal.md](project/docs/proposal.md) | 立项目标和最终完成情况对照 |
+| [project/docs/feasibility.md](project/docs/feasibility.md) | 2026-10 立项前的可行性验证记录（历史文档） |
+| [project/evidence/](project/evidence/) | 全部原始运行日志 |
+| [project/programs/](project/programs/) | 5 个 Linux 测试程序源码 |
+| [project/scripts/](project/scripts/) | 交叉编译、镜像注入、启动脚本 |
+| [project/bench/](project/bench/) | 系统调用开销基准的源码和复现步骤 |
+| [project/docs/upstream-rCore-Tutorial-v3.md](project/docs/upstream-rCore-Tutorial-v3.md) | 上游仓库 README 的存档 |
 
-By default it will overwrite the device `/dev/sdb` which is the SD card, but you can provide another location. For example, `make sdcard SDCARD=/dev/sdc`.
+主要内核改动：
 
-After that, remove the SD card from PC and insert it to the slot of K210. Connect the K210 to PC and then:
+- [`os/src/mm/memory_set.rs`](os/src/mm/memory_set.rs)：ELF 装载、页内偏移、`ET_DYN` load bias、`ElfInfo`
+- [`os/src/task/process.rs`](os/src/task/process.rs)：`Abi` 字段、Linux 启动栈、进程 `exec`/`fork`
+- [`os/src/trap/mod.rs`](os/src/trap/mod.rs) 和 [`os/src/syscall/mod.rs`](os/src/syscall/mod.rs)：系统调用入口和 ABI 分派
+- [`os/src/syscall/linux.rs`](os/src/syscall/linux.rs)：Linux 系统调用实现
+- [`os/src/syscall/process.rs`](os/src/syscall/process.rs)：`.linux-abi` 清单判断和 `execve`
+- [`os/src/fs/inode.rs`](os/src/fs/inode.rs)、[`os/src/fs/mod.rs`](os/src/fs/mod.rs)、[`easy-fs/src/vfs.rs`](easy-fs/src/vfs.rs)：文件元数据、定位、目录项
 
-```sh
-$ git clone https://github.com/rcore-os/rCore-Tutorial-v3.git
-$ cd rCore-Tutorial-v3/os
-$ make run BOARD=k210
-```
+## 团队与上游
 
-Type `Ctrl+]` to disconnect from K210.
+- 吕思睿：内核装载与启动路径、系统调用分派框架。
+- 李劲翔：系统调用兼容层实现、交叉编译与验证脚本。
+- 共同：联调、回归测试和文档。
 
-
-## Show runtime debug info of OS kernel version
-The branch of ch9-log contains a lot of debug info. You could try to run rcore tutorial 
-for understand the internal behavior of os kernel.
-
-```sh
-$ git clone https://github.com/rcore-os/rCore-Tutorial-v3.git
-$ cd rCore-Tutorial-v3/os
-$ git checkout ch9-log
-$ make run
-......
-[rustsbi] RustSBI version 0.2.0-alpha.10, adapting to RISC-V SBI v0.3
-.______       __    __      _______.___________.  _______..______   __
-|   _  \     |  |  |  |    /       |           | /       ||   _  \ |  |
-|  |_)  |    |  |  |  |   |   (----`---|  |----`|   (----`|  |_)  ||  |
-|      /     |  |  |  |    \   \       |  |      \   \    |   _  < |  |
-|  |\  \----.|  `--'  |.----)   |      |  |  .----)   |   |  |_)  ||  |
-| _| `._____| \______/ |_______/       |__|  |_______/    |______/ |__|
-
-[rustsbi] Implementation: RustSBI-QEMU Version 0.0.2
-[rustsbi-dtb] Hart count: cluster0 with 1 cores
-[rustsbi] misa: RV64ACDFIMSU
-[rustsbi] mideleg: ssoft, stimer, sext (0x222)
-[rustsbi] medeleg: ima, ia, bkpt, la, sa, uecall, ipage, lpage, spage (0xb1ab)
-[rustsbi] pmp0: 0x10000000 ..= 0x10001fff (rw-)
-[rustsbi] pmp1: 0x2000000 ..= 0x200ffff (rw-)
-[rustsbi] pmp2: 0xc000000 ..= 0xc3fffff (rw-)
-[rustsbi] pmp3: 0x80000000 ..= 0x8fffffff (rwx)
-[rustsbi] enter supervisor 0x80200000
-[KERN] rust_main() begin
-[KERN] clear_bss() begin
-[KERN] clear_bss() end
-[KERN] mm::init() begin
-[KERN] mm::init_heap() begin
-[KERN] mm::init_heap() end
-[KERN] mm::init_frame_allocator() begin
-[KERN] mm::frame_allocator::lazy_static!FRAME_ALLOCATOR begin
-......
-```
-
-## Rustdoc
-
-Currently it can only help you view the code since only a tiny part of the code has been documented.
-
-You can open a doc html of `os` using `cargo doc --no-deps --open` under `os` directory.
-
-### OS-API-DOCS
-The API Docs for Ten OS
-1. [Lib-OS API doc](https://rcore-os.github.io/rCore-Tutorial-v3/ch1/os/index.html)
-1. [Batch-OS API doc](https://rcore-os.github.io/rCore-Tutorial-v3/ch2/os/index.html)
-1. [MultiProg-OS API doc](https://rcore-os.github.io/rCore-Tutorial-v3/ch3-coop/os/index.html)
-1. [TimeSharing-OS API doc](https://rcore-os.github.io/rCore-Tutorial-v3/ch3/os/index.html)
-1. [AddrSpace-OS API doc](https://rcore-os.github.io/rCore-Tutorial-v3/ch4/os/index.html)
-1. [Process-OS API doc](https://rcore-os.github.io/rCore-Tutorial-v3/ch5/os/index.html)
-1. [FileSystem-OS API doc](https://rcore-os.github.io/rCore-Tutorial-v3/ch6/os/index.html)
-1. [IPC-OS API doc](https://rcore-os.github.io/rCore-Tutorial-v3/ch7/os/index.html)
-1. [SyncMutex-OS API doc](https://rcore-os.github.io/rCore-Tutorial-v3/ch8/os/index.html)
-1. [IODevice-OS API doc](https://rcore-os.github.io/rCore-Tutorial-v3/ch9/os/index.html)
-
-#### [OS API chinese doc](https://github.com/rcore-os/rCore-Tutorial-v3-api-doc/blob/main/rCore-Tutorial-v3.md)
-
-## Working in progress
-
-Our first release 3.6.0 (chapter 1-9) has been published, and we are still working on it.
-
-* chapter 9: need more descripts about different I/O devices
-
-Here are the updates since 3.5.0:
-
-### Completed
-
-* [x] automatically clean up and rebuild before running our project on a different platform
-* [x] fix `power` series application in early chapters, now you can find modulus in the output
-* [x] use `UPSafeCell` instead of `RefCell` or `spin::Mutex` in order to access static data structures and adjust its API so that it cannot be borrowed twice at a time(mention `& .exclusive_access().task[0]` in `run_first_task`)
-* [x] move `TaskContext` into `TaskControlBlock` instead of restoring it in place on kernel stack(since ch3), eliminating annoying `task_cx_ptr2`
-* [x] replace `llvm_asm!` with `asm!`
-* [x] expand the fs image size generated by `rcore-fs-fuse` to 128MiB
-* [x] add a new test named `huge_write` which evaluates the fs performance(qemu\~500KiB/s k210\~50KiB/s)
-* [x] flush all block cache to disk after a fs transaction which involves write operation
-* [x] replace `spin::Mutex` with `UPSafeCell` before SMP chapter
-* [x] add codes for a new chapter about synchronization & mutual exclusion(uniprocessor only)
-* [x] bug fix: we should call `find_pte` rather than `find_pte_create` in `PageTable::unmap`
-* [x] clarify: "check validity of level-3 pte in `find_pte` instead of checking it outside this function" should not be a bug
-* [x] code of chapter 8: synchronization on a uniprocessor
-* [x] switch the code of chapter 6 and chapter 7
-* [x] support signal mechanism in chapter 7/8(only works for apps with a single thread)
-* [x] Add boards/ directory and support rustdoc, for example you can use `cargo doc --no-deps --open` to view the documentation of a crate
-* [x] code of chapter 9: device drivers based on interrupts, including UART, block, keyboard, mouse, gpu devices
-* [x] add CI autotest and doc in github 
-### Todo(High priority)
-
-* [ ] review documentation, current progress: 8/9
-* [ ] use old fs image optionally, do not always rebuild the image
-* [ ] shell functionality improvement(to be continued...)
-* [ ] give every non-zero process exit code an unique and clear error type
-* [ ] effective error handling of mm module
-* [ ] add more os functions for understanding os conecpts and principles
-### Todo(Low priority)
-
-* [ ] rewrite practice doc and remove some inproper questions
-* [ ] provide smooth debug experience at a Rust source code level
-* [ ] format the code using official tools
-
-### Crates
-
-We will add them later.
+项目基于 [rCore-Tutorial-v3](https://github.com/rcore-os/rCore-Tutorial-v3)，基线是分支 `oslab-2026-base` 的 commit `c91bd3752b53ff48555aef4e3c7b8d5ddc8ee6e1`。上游 README 原文保存在 [project/docs/upstream-rCore-Tutorial-v3.md](project/docs/upstream-rCore-Tutorial-v3.md)。许可证见 [LICENSE](LICENSE)。
